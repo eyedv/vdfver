@@ -1,0 +1,440 @@
+import discord
+from discord.ext import commands
+import json
+import os
+import asyncio
+
+# ==================== МОБИЛЬНЫЙ СТАТУС (НЕОФИЦИАЛЬНО) ====================
+# ⚠️ Нарушает правила Discord. Может привести к блокировке бота. На свой страх и риск.
+import discord.gateway
+
+_original_identify = discord.gateway.DiscordWebSocket.identify
+
+async def _patched_identify(self, *args, **kwargs):
+    payload = {
+        "op": self.IDENTIFY,
+        "d": {
+            "token": self.token,
+            "properties": {
+                "os": "iOS",
+                "browser": "Discord iOS",
+                "device": "iPhone",
+            },
+            "compress": True,
+            "large_threshold": 250,
+            # ВАЖНО: без этого Discord закроет соединение с 4013
+            "intents": self._connection.intents.value,
+        },
+    }
+    if self.shard_id is not None and self.shard_count is not None:
+        payload["d"]["shard"] = [self.shard_id, self.shard_count]
+
+    seq = getattr(self._connection, "sequence", None)
+    if seq is None:
+        seq = getattr(self, "sequence", None)
+    if seq is not None:
+        payload["d"]["seq"] = seq
+
+    await self.send_as_json(payload)
+
+discord.gateway.DiscordWebSocket.identify = _patched_identify
+# ========================================================================
+
+# ==================== КОНФИГ ====================
+TOKEN = 'ВСТАВЬ_СВОЙ_ТОКЕН_СЮДА'
+
+GUILD_ID = 747040828857516032              # сервер
+TRIGGER_CHANNEL_ID = 747040828857516036    # канал-триггер для временных комнат
+AUTO_ROLE_ID = 1575148143220232283         # роль при входе
+
+TEMP_ROOMS_FILE = 'temp_rooms.json'
+GREETED_FILE = 'greeted_users.json'
+
+WELCOME_TEXT = "Дарова! 👋\n\nНе еблань на сервере и кайфуй."
+
+# ==================== INTENTS ====================
+intents = discord.Intents.default()
+intents.members = True
+intents.voice_states = True
+intents.message_content = True
+
+bot = commands.Bot(command_prefix='!', intents=intents)
+
+# ==================== СОСТОЯНИЕ ====================
+rooms: dict[int, dict] = {}
+watchers: dict[int, asyncio.Task] = {}
+greeted_users: set[int] = set()
+
+
+def load_state():
+    global rooms, greeted_users
+    if os.path.exists(TEMP_ROOMS_FILE):
+        try:
+            with open(TEMP_ROOMS_FILE, 'r', encoding='utf-8') as f:
+                raw = json.load(f)
+            rooms = {int(k): v for k, v in raw.items()}
+        except Exception:
+            rooms = {}
+    if os.path.exists(GREETED_FILE):
+        try:
+            with open(GREETED_FILE, 'r', encoding='utf-8') as f:
+                greeted_users = set(int(x) for x in json.load(f).get('greeted', []))
+        except Exception:
+            greeted_users = set()
+
+
+def save_rooms():
+    with open(TEMP_ROOMS_FILE, 'w', encoding='utf-8') as f:
+        json.dump({str(k): v for k, v in rooms.items()}, f, ensure_ascii=False, indent=2)
+
+
+def save_greeted():
+    with open(GREETED_FILE, 'w', encoding='utf-8') as f:
+        json.dump({'greeted': list(greeted_users)}, f, ensure_ascii=False, indent=2)
+
+
+# ==================== КОМНАТЫ: EMBED + VIEW ====================
+
+def build_control_embed(channel: discord.VoiceChannel, owner: discord.Member, locked: bool) -> discord.Embed:
+    embed = discord.Embed(
+        title="Управление комнатой",
+        description=(
+            f"**Владелец:** {owner.mention}\n"
+            f"**Лимит участников:** {channel.user_limit if channel.user_limit else '∞'}\n"
+            f"**Статус:** {'🔒 закрыта' if locked else '🔓 открыта'}"
+        ),
+        color=discord.Color.from_rgb(0, 0, 0)
+    )
+    embed.set_footer(text="Комната удалится автоматически, когда все выйдут")
+    return embed
+
+
+class RoomControlView(discord.ui.View):
+    def __init__(self, channel_id: int):
+        super().__init__(timeout=None)
+        self.channel_id = channel_id
+
+    def _room(self):
+        return rooms.get(self.channel_id)
+
+    def _is_owner(self, interaction: discord.Interaction) -> bool:
+        info = self._room()
+        return info is not None and interaction.user.id == info['owner_id']
+
+    async def _refresh(self, interaction: discord.Interaction):
+        info = self._room()
+        if not info:
+            return
+        channel = interaction.guild.get_channel(self.channel_id)
+        owner = interaction.guild.get_member(info['owner_id'])
+        if not channel or not owner:
+            return
+        try:
+            msg = await channel.fetch_message(info['control_message_id'])
+            await msg.edit(embed=build_control_embed(channel, owner, info.get('locked', False)))
+        except Exception:
+            pass
+
+    @discord.ui.button(label="Изменить лимит", style=discord.ButtonStyle.secondary,
+                       custom_id="room_limit", emoji="👥")
+    async def limit_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self._is_owner(interaction):
+            return await interaction.response.send_message("Только владелец.", ephemeral=True)
+        await interaction.response.send_modal(LimitModal(self.channel_id))
+
+    @discord.ui.button(label="Закрыть / Открыть", style=discord.ButtonStyle.secondary,
+                       custom_id="room_lock", emoji="🔒")
+    async def lock_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self._is_owner(interaction):
+            return await interaction.response.send_message("Только владелец.", ephemeral=True)
+        info = self._room()
+        channel = interaction.guild.get_channel(self.channel_id)
+        if not info or not channel:
+            return await interaction.response.send_message("Комната не найдена.", ephemeral=True)
+
+        new_locked = not info.get('locked', False)
+        info['locked'] = new_locked
+        save_rooms()
+
+        ow = channel.overwrites
+        default_role = interaction.guild.default_role
+        if new_locked:
+            ow[default_role] = discord.PermissionOverwrite(connect=False)
+        else:
+            ow[default_role] = discord.PermissionOverwrite(connect=None)
+        try:
+            await channel.edit(overwrites=ow)
+        except discord.Forbidden:
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+
+        await interaction.response.defer()
+        await self._refresh(interaction)
+
+    @discord.ui.button(label="Кикнуть", style=discord.ButtonStyle.secondary,
+                       custom_id="room_kick", emoji="👢")
+    async def kick_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self._is_owner(interaction):
+            return await interaction.response.send_message("Только владелец.", ephemeral=True)
+        channel = interaction.guild.get_channel(self.channel_id)
+        if not channel:
+            return await interaction.response.send_message("Комната не найдена.", ephemeral=True)
+        targets = [m for m in channel.members if m.id != interaction.user.id]
+        if not targets:
+            return await interaction.response.send_message("Некого кикать.", ephemeral=True)
+        await interaction.response.send_message("Кого кикнуть?", view=KickSelectView(self.channel_id, targets), ephemeral=True)
+
+    @discord.ui.button(label="Передать владение", style=discord.ButtonStyle.secondary,
+                       custom_id="room_transfer", emoji="👑")
+    async def transfer_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not self._is_owner(interaction):
+            return await interaction.response.send_message("Только владелец.", ephemeral=True)
+        channel = interaction.guild.get_channel(self.channel_id)
+        if not channel:
+            return await interaction.response.send_message("Комната не найдена.", ephemeral=True)
+        targets = [m for m in channel.members if m.id != interaction.user.id]
+        if not targets:
+            return await interaction.response.send_message("Некому передать.", ephemeral=True)
+        await interaction.response.send_message("Кому передать?", view=TransferSelectView(self.channel_id, targets), ephemeral=True)
+
+
+class LimitModal(discord.ui.Modal, title="Лимит участников"):
+    value = discord.ui.TextInput(label="0 = без лимита", placeholder="0-99", max_length=2, required=True)
+
+    def __init__(self, channel_id: int):
+        super().__init__()
+        self.channel_id = channel_id
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            limit = int(self.value.value)
+        except ValueError:
+            return await interaction.response.send_message("Введи число.", ephemeral=True)
+        if not (0 <= limit <= 99):
+            return await interaction.response.send_message("0-99.", ephemeral=True)
+        channel = interaction.guild.get_channel(self.channel_id)
+        if not channel:
+            return await interaction.response.send_message("Не найдено.", ephemeral=True)
+        try:
+            await channel.edit(user_limit=limit)
+        except discord.Forbidden:
+            return await interaction.response.send_message("Нет прав.", ephemeral=True)
+        await interaction.response.defer()
+        info = rooms.get(self.channel_id)
+        owner = interaction.guild.get_member(info['owner_id'])
+        try:
+            msg = await channel.fetch_message(info['control_message_id'])
+            await msg.edit(embed=build_control_embed(channel, owner, info.get('locked', False)))
+        except Exception:
+            pass
+
+
+class KickSelectView(discord.ui.View):
+    def __init__(self, channel_id: int, targets: list):
+        super().__init__(timeout=60)
+        self.add_item(KickSelect(channel_id, targets))
+
+
+class KickSelect(discord.ui.Select):
+    def __init__(self, channel_id: int, targets: list):
+        self.channel_id = channel_id
+        options = [discord.SelectOption(label=m.display_name, value=str(m.id)) for m in targets[:25]]
+        super().__init__(placeholder="Кого кикнуть?", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        channel = interaction.guild.get_channel(self.channel_id)
+        member = interaction.guild.get_member(int(self.values[0]))
+        if channel and member:
+            try:
+                await member.move_to(None)
+                await interaction.response.send_message(f"{member.mention} кикнут.", ephemeral=True)
+            except discord.Forbidden:
+                await interaction.response.send_message("Нет прав.", ephemeral=True)
+        else:
+            await interaction.response.send_message("Уже вышел.", ephemeral=True)
+
+
+class TransferSelectView(discord.ui.View):
+    def __init__(self, channel_id: int, targets: list):
+        super().__init__(timeout=60)
+        self.add_item(TransferSelect(channel_id, targets))
+
+
+class TransferSelect(discord.ui.Select):
+    def __init__(self, channel_id: int, targets: list):
+        self.channel_id = channel_id
+        options = [discord.SelectOption(label=m.display_name, value=str(m.id)) for m in targets[:25]]
+        super().__init__(placeholder="Кому передать?", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        channel = interaction.guild.get_channel(self.channel_id)
+        new_owner = interaction.guild.get_member(int(self.values[0]))
+        info = rooms.get(self.channel_id)
+        if not channel or not new_owner or not info:
+            return await interaction.response.send_message("Не найдено.", ephemeral=True)
+        info['owner_id'] = new_owner.id
+        save_rooms()
+        try:
+            msg = await channel.fetch_message(info['control_message_id'])
+            await msg.edit(embed=build_control_embed(channel, new_owner, info.get('locked', False)))
+        except Exception:
+            pass
+        await interaction.response.send_message(f"Владение передано {new_owner.mention}.", ephemeral=True)
+
+
+# ==================== ЛОГИКА КОМНАТ ====================
+
+async def create_temp_channel(member: discord.Member, trigger: discord.VoiceChannel):
+    guild = member.guild
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(connect=True),
+        member: discord.PermissionOverwrite(connect=True, manage_channels=True),
+        guild.me: discord.PermissionOverwrite(connect=True, manage_channels=True),
+    }
+    try:
+        channel = await guild.create_voice_channel(
+            name=f"[#q] {member.display_name}",
+            overwrites=overwrites,
+            category=trigger.category,
+            reason=f"Временная комната для {member}"
+        )
+    except (discord.Forbidden, discord.HTTPException) as e:
+        print(f"[!] Не удалось создать комнату: {e}")
+        return
+
+    try:
+        await member.move_to(channel)
+    except discord.Forbidden:
+        pass
+
+    embed = build_control_embed(channel, member, locked=False)
+    view = RoomControlView(channel.id)
+    try:
+        msg = await channel.send(embed=embed, view=view)
+    except discord.HTTPException:
+        try:
+            msg = await guild.get_channel(TRIGGER_CHANNEL_ID).send(
+                content=f"Управление {channel.mention}:", embed=embed, view=view
+            )
+        except Exception:
+            msg = None
+
+    rooms[channel.id] = {
+        'owner_id': member.id,
+        'control_message_id': msg.id if msg else 0,
+        'locked': False,
+    }
+    save_rooms()
+    start_watcher(channel.id)
+    print(f"[+] Комната {channel.name} ({channel.id}) для {member}")
+
+
+def start_watcher(channel_id: int):
+    if channel_id in watchers and not watchers[channel_id].done():
+        return
+    watchers[channel_id] = asyncio.create_task(watch_empty(channel_id))
+
+
+async def watch_empty(channel_id: int):
+    await asyncio.sleep(2)
+    while True:
+        await asyncio.sleep(3)
+        if channel_id not in rooms:
+            return
+        guild = bot.get_guild(GUILD_ID)
+        if not guild:
+            return
+        channel = guild.get_channel(channel_id)
+        if not channel:
+            rooms.pop(channel_id, None)
+            save_rooms()
+            return
+        if len(channel.members) == 0:
+            await delete_temp_channel(channel_id, reason="Все вышли")
+            return
+
+
+async def delete_temp_channel(channel_id: int, reason: str = ""):
+    rooms.pop(channel_id, None)
+    save_rooms()
+    watchers.pop(channel_id, None)
+    guild = bot.get_guild(GUILD_ID)
+    if not guild:
+        return
+    channel = guild.get_channel(channel_id)
+    if channel:
+        try:
+            await channel.delete(reason=reason)
+            print(f"[-] Удалена {channel.name}: {reason}")
+        except discord.HTTPException as e:
+            print(f"[!] Ошибка удаления: {e}")
+
+
+# ==================== СОБЫТИЯ ====================
+
+@bot.event
+async def on_ready():
+    await bot.change_presence(
+        status=discord.Status.idle,
+        activity=discord.CustomActivity(name="")
+    )
+    print(f'Бот {bot.user} готов: статус IDLE (Не активен)')
+
+    for cid, info in rooms.items():
+        bot.add_view(RoomControlView(cid), message_id=info.get('control_message_id') or None)
+
+    guild = bot.get_guild(GUILD_ID)
+    if guild:
+        for cid in list(rooms.keys()):
+            channel = guild.get_channel(cid)
+            if not channel:
+                rooms.pop(cid, None)
+                continue
+            if len(channel.members) == 0:
+                await delete_temp_channel(cid, reason="Пустая после рестарта")
+            else:
+                start_watcher(cid)
+        save_rooms()
+
+
+@bot.event
+async def on_member_join(member: discord.Member):
+    if member.guild.id != GUILD_ID:
+        return
+
+    role = member.guild.get_role(AUTO_ROLE_ID)
+    if role and not member.bot:
+        try:
+            if role < member.guild.me.top_role:
+                await member.add_roles(role, reason="Автовыдача роли при входе")
+                print(f"[+] Роль выдана {member}")
+        except discord.Forbidden:
+            print(f"[!] Нет прав выдать роль {member}")
+
+    if member.bot or member.id in greeted_users:
+        return
+    try:
+        await member.send(WELCOME_TEXT)
+        print(f"[+] Приветствие отправлено {member}")
+    except discord.Forbidden:
+        print(f"[!] ЛС закрыты у {member}")
+    except discord.HTTPException:
+        pass
+    greeted_users.add(member.id)
+    save_greeted()
+
+
+@bot.event
+async def on_voice_state_update(member: discord.Member,
+                                before: discord.VoiceState,
+                                after: discord.VoiceState):
+    if member.guild.id != GUILD_ID:
+        return
+
+    if after.channel and after.channel.id == TRIGGER_CHANNEL_ID:
+        if not any(info['owner_id'] == member.id for info in rooms.values()):
+            asyncio.create_task(create_temp_channel(member, after.channel))
+
+
+# ==================== ЗАПУСК ====================
+load_state()
+bot.run(TOKEN)
